@@ -186,13 +186,13 @@ pub async fn handle(state: Arc<AppState>, request: Request<Incoming>) -> ProxyRe
         return vllm::models(&state.http, &state.cards, &config).await;
     }
     if get && path == "/readyz" {
-        return vllm::health(&state.http, &config, false).await;
+        return vllm::health(&state.http, &config, parts.uri.query(), false).await;
     }
     if (get && path == "/health") || ((get || parts.method == Method::POST) && path == "/ping") {
-        return vllm::health(&state.http, &config, true).await;
+        return vllm::health(&state.http, &config, parts.uri.query(), true).await;
     }
     if get && path == "/metrics" {
-        return vllm::metrics(&state.http, &config).await;
+        return vllm::metrics(&state.http, &config, parts.uri.query()).await;
     }
 
     let max_body = config.max_body_bytes;

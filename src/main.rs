@@ -537,4 +537,48 @@ models:
         relay_task.abort();
         mock_task.abort();
     }
+
+    #[tokio::test]
+    async fn per_model_health_isolates_down_upstreams() {
+        let (ok_addr, ok_task) = spawn_mock_vllm().await;
+        // Bind and drop a listener to guarantee an unreachable port
+        let dead_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let yaml = format!(
+            r#"
+listen: 127.0.0.1:0
+models:
+  - alias: healthy/model
+    url: http://{ok_addr}
+    model: upstream/qwen4
+  - alias: down/model
+    url: http://127.0.0.1:{dead_port}
+"#
+        );
+        let (relay_addr, relay_task) = spawn_relay(&yaml).await;
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<Full<Bytes>>();
+
+        let get = |path: &str| {
+            let client = client.clone();
+            let uri = format!("http://{relay_addr}{path}");
+            async move {
+                client
+                    .request(Request::get(uri).body(Full::new(Bytes::new())).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+
+        assert_eq!(get("/health").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(get("/readyz").await, StatusCode::OK);
+        assert_eq!(get("/health?model=healthy%2Fmodel").await, StatusCode::OK);
+        assert_eq!(get("/health?model=healthy/model").await, StatusCode::OK);
+        assert_eq!(get("/health?model=down/model").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(get("/health?model=unknown").await, StatusCode::NOT_FOUND);
+
+        relay_task.abort();
+        ok_task.abort();
+    }
 }

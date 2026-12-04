@@ -157,7 +157,77 @@ pub async fn models(client: &HttpClient, cache: &CardCache, config: &Config) -> 
     json_response(StatusCode::OK, &json!({"object": "list", "data": data}))
 }
 
-pub async fn health(client: &HttpClient, config: &Config, require_all: bool) -> ProxyResponse {
+pub fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub async fn health(
+    client: &HttpClient,
+    config: &Config,
+    query: Option<&str>,
+    require_all: bool,
+) -> ProxyResponse {
+    if let Some(alias) = query_param(query, "model").filter(|s| !s.is_empty()) {
+        let Some(route) = config.models.get(&alias) else {
+            return model_not_found(config, &alias);
+        };
+        let results = join_all(route.upstreams.iter().map(|upstream| async {
+            probe_get(client, upstream, route.bearer.as_ref(), "/health")
+                .await
+                .is_some()
+        }))
+        .await;
+        return if results.into_iter().any(|ok| ok) {
+            empty_response(StatusCode::OK)
+        } else {
+            empty_response(StatusCode::SERVICE_UNAVAILABLE)
+        };
+    }
+
     let servers = config.servers();
     let healthy: HashMap<&str, bool> = join_all(servers.iter().map(|(upstream, bearer)| async {
         (
@@ -195,8 +265,23 @@ struct Family {
     samples: Vec<String>,
 }
 
-pub async fn metrics(client: &HttpClient, config: &Config) -> ProxyResponse {
-    let servers = config.servers();
+pub async fn metrics(client: &HttpClient, config: &Config, query: Option<&str>) -> ProxyResponse {
+    let scoped_route = match query_param(query, "model").filter(|s| !s.is_empty()) {
+        Some(alias) => match config.models.get(&alias) {
+            Some(route) => Some(route),
+            None => return model_not_found(config, &alias),
+        },
+        None => None,
+    };
+
+    let servers: Vec<(Arc<Upstream>, Option<HeaderValue>)> = match scoped_route {
+        Some(route) => route
+            .upstreams
+            .iter()
+            .map(|u| (u.clone(), route.bearer.clone()))
+            .collect(),
+        None => config.servers(),
+    };
     let scraped = join_all(servers.iter().map(|(upstream, bearer)| async {
         let (ct, body) = probe_get(client, upstream, bearer.as_ref(), "/metrics").await?;
         let text = String::from_utf8(body.to_vec()).ok()?;
@@ -211,11 +296,18 @@ pub async fn metrics(client: &HttpClient, config: &Config) -> ProxyResponse {
     for (upstream, kind, text) in scraped.into_iter().flatten() {
         content_type = content_type.or(kind);
         let mut renames: Vec<(String, String)> = Vec::new();
-        for route in config.models.values() {
-            if route.upstreams.iter().any(|u| u.url == upstream.url) {
-                let from = format!("model_name=\"{}\"", route.upstream_model);
-                if !renames.iter().any(|(known, _)| *known == from) {
-                    renames.push((from, format!("model_name=\"{}\"", route.alias)));
+        if let Some(route) = scoped_route {
+            renames.push((
+                format!("model_name=\"{}\"", route.upstream_model),
+                format!("model_name=\"{}\"", route.alias),
+            ));
+        } else {
+            for route in config.models.values() {
+                if route.upstreams.iter().any(|u| u.url == upstream.url) {
+                    let from = format!("model_name=\"{}\"", route.upstream_model);
+                    if !renames.iter().any(|(known, _)| *known == from) {
+                        renames.push((from, format!("model_name=\"{}\"", route.alias)));
+                    }
                 }
             }
         }
