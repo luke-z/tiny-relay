@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::Context;
 use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -78,10 +78,7 @@ async fn main() -> anyhow::Result<()> {
                                 let state = state.clone();
                                 async move { Ok::<_, Infallible>(proxy::handle(state, req).await) }
                             });
-                            let conn = http1::Builder::new()
-                                .keep_alive(true)
-                                .header_read_timeout(Duration::from_secs(10))
-                                .serve_connection(io, svc);
+                            let conn = http1_builder().serve_connection(io, svc);
                             tokio::pin!(conn);
                             tokio::select! {
                                 res = conn.as_mut() => {
@@ -114,6 +111,15 @@ async fn main() -> anyhow::Result<()> {
         connections.abort_all();
     }
     Ok(())
+}
+
+fn http1_builder() -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .keep_alive(true)
+        .header_read_timeout(Duration::from_secs(10));
+    builder
 }
 
 fn describe(config: &Config) {
@@ -260,7 +266,7 @@ mod tests {
                         };
                         Ok::<_, Infallible>(resp)
                     });
-                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    let _ = http1_builder().serve_connection(io, svc).await;
                 });
             }
         });
@@ -284,7 +290,7 @@ mod tests {
                         let state = state.clone();
                         async move { Ok::<_, Infallible>(proxy::handle(state, req).await) }
                     });
-                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    let _ = http1_builder().serve_connection(io, svc).await;
                 });
             }
         });
