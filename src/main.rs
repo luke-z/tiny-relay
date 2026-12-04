@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::Context;
 use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -82,7 +82,10 @@ async fn main() -> anyhow::Result<()> {
                             tokio::pin!(conn);
                             tokio::select! {
                                 res = conn.as_mut() => {
-                                    if let Err(err) = res && !err.is_incomplete_message() {
+                                    if let Err(err) = res
+                                        && !err.is_incomplete_message()
+                                        && !err.is_closed()
+                                    {
                                         log_warn!("connection error: {err}");
                                     }
                                 }
@@ -115,10 +118,7 @@ async fn main() -> anyhow::Result<()> {
 
 fn http1_builder() -> http1::Builder {
     let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .keep_alive(true)
-        .header_read_timeout(Duration::from_secs(10));
+    builder.keep_alive(true);
     builder
 }
 
