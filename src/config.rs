@@ -70,7 +70,7 @@ enum KeysFileEntries {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileModel {
-    alias: String,
+    alias: Option<String>,
     #[serde(default)]
     aliases: Vec<String>,
     url: OneOrMany,
@@ -340,20 +340,44 @@ impl Config {
         let mut models: IndexMap<String, Arc<Route>> = IndexMap::new();
 
         for (idx, entry) in file.models.into_iter().enumerate() {
-            let primary = entry.alias.trim().to_string();
-            if primary.is_empty() {
-                bail!("models[{idx}]: alias must not be empty");
-            }
-            let upstream_model_str = match entry.model {
+            let explicit_model = match entry.model {
                 Some(m) => {
                     let m = m.trim().to_string();
                     if m.is_empty() {
-                        bail!("models[{idx}] ({primary}): model must not be empty");
+                        bail!("models[{idx}]: model must not be empty");
                     }
-                    m
+                    Some(m)
                 }
-                None => primary.clone(),
+                None => None,
             };
+
+            let mut all_aliases = Vec::with_capacity(1 + entry.aliases.len());
+            if let Some(alias) = entry.alias {
+                let alias = alias.trim().to_string();
+                if alias.is_empty() {
+                    bail!("models[{idx}]: alias must not be empty");
+                }
+                all_aliases.push(alias);
+            } else if let Some(ref model_name) = explicit_model {
+                // When using `model:` + optional `aliases:` (without legacy `alias:`),
+                // the canonical upstream `model` name is always routable too.
+                all_aliases.push(model_name.clone());
+            }
+            for extra in entry.aliases {
+                let extra = extra.trim().to_string();
+                if extra.is_empty() {
+                    bail!("models[{idx}]: aliases must not contain empty strings");
+                }
+                if !all_aliases.contains(&extra) {
+                    all_aliases.push(extra);
+                }
+            }
+            let Some(primary) = all_aliases.first().cloned() else {
+                bail!(
+                    "models[{idx}]: set `model`, `aliases`, or `alias` with at least one model name"
+                );
+            };
+            let upstream_model_str = explicit_model.unwrap_or_else(|| primary.clone());
 
             let raw_urls = entry.url.into_vec();
             if raw_urls.is_empty() {
@@ -405,18 +429,6 @@ impl Config {
                 serde_json::to_vec(upstream_model.as_ref()).expect("strings serialize"),
             );
             let upstream_model_raw = Bytes::copy_from_slice(upstream_model.as_bytes());
-
-            let mut all_aliases = Vec::with_capacity(1 + entry.aliases.len());
-            all_aliases.push(primary);
-            for extra in entry.aliases {
-                let extra = extra.trim().to_string();
-                if extra.is_empty() {
-                    bail!("models[{idx}]: aliases must not contain empty strings");
-                }
-                if !all_aliases.contains(&extra) {
-                    all_aliases.push(extra);
-                }
-            }
 
             for alias in all_aliases {
                 if models.contains_key(&alias) {

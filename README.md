@@ -23,17 +23,18 @@ listen: 0.0.0.0:8080
 api_keys_file: /secrets/keys.yaml
 
 models:
-  - alias: primitive-ai/Qwen4-35B-A3B-NVFP4
+  - model: primitive-ai/Qwen4-35B-A3B-NVFP4
+    url: http://192.168.1.40:8001
+    api_key_env: VLLM_API_KEY
     aliases:
       - qwen4
       - Qwen/Qwen4-35B-A3B
-    url: http://192.168.1.40:8001
-    model: primitive-ai/Qwen4-35B-A3B-NVFP4
-    api_key_env: VLLM_API_KEY
 
-  - alias: BAAI/bge-m3
+  - model: BAAI/bge-m3
     url: http://192.168.1.30:8003
     api_key_env: VLLM_API_KEY
+    aliases:
+      - bge-m3
 ```
 
 ### Named API keys & zero-downtime rotation
@@ -52,7 +53,7 @@ rotation-2026-12: "sk-..."
 - Empty or invalid edits fail closed and keep the last valid key set active.
 - Inline/env-backed `api_keys:` (`- name: ... / key_env: ...`) and simple `api_key` / `api_key_env` are also supported.
 
-- `models` is ordered; the first entry's primary `alias` is the default route for requests without a `model` field (such as `/version` or `/tokenizer_info`).
+- `models` is ordered; when using `model:` + optional `aliases:`, the canonical `model` name is automatically routable alongside every entry in `aliases`. Omitting `model` defaults it to the first entry in `aliases`. Legacy single `alias:` is also accepted. The first route is the default for requests without a `model` field (such as `/version` or `/tokenizer_info`).
 - `url` accepts either a single URL or a list of URLs (least-busy routing with 10 s failover on connection errors).
 - Unknown YAML fields are rejected at startup/reload.
 - Set `LOG_LEVEL=warn` (or `error`, `info`, `debug`) to control logging.

@@ -25,23 +25,22 @@ api_keys_file: /secrets/keys.yaml
 # shutdown_grace_secs: 10
 
 models:
-  - alias: primitive-ai/Qwen4-35B-A3B-NVFP4
+  - model: primitive-ai/Qwen4-35B-A3B-NVFP4
+    url: http://192.168.1.40:8001
+    api_key_env: VLLM_API_KEY
     aliases:
       - qwen4
       - Qwen/Qwen4-35B-A3B
-    url: http://192.168.1.40:8001
-    model: primitive-ai/Qwen4-35B-A3B-NVFP4
-    api_key_env: VLLM_API_KEY
 
-  - alias: BAAI/bge-m3
-    aliases:
-      - bge-m3
+  - model: BAAI/bge-m3
     url: http://192.168.1.30:8003
     api_key_env: VLLM_API_KEY
+    aliases:
+      - bge-m3
 
-  - alias: Qwen/Qwen3-Reranker-0.6B
+  - model: Qwen/Qwen3-Reranker-0.6B
+    url: http://192.168.1.30:8004
+    api_key_env: VLLM_API_KEY
     aliases:
       - qwen3-reranker-0.6b
       - reranker
-    url: http://192.168.1.30:8004
-    api_key_env: VLLM_API_KEY

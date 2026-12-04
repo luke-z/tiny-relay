@@ -581,4 +581,50 @@ models:
         relay_task.abort();
         ok_task.abort();
     }
+
+    #[test]
+    fn model_and_aliases_without_alias_field() {
+        let yaml = r#"
+models:
+  - model: primitive-ai/Qwen4-35B-A3B-NVFP4
+    url: http://127.0.0.1:8001
+    aliases:
+      - qwen4
+      - Qwen/Qwen4-35B-A3B
+  - url: http://127.0.0.1:8003
+    aliases:
+      - BAAI/bge-m3
+      - bge-m3
+  - model: Qwen/Qwen3-Reranker-0.6B
+    url: http://127.0.0.1:8004
+"#;
+        let cfg = Config::parse_yaml(yaml, None).unwrap();
+        assert_eq!(cfg.models.len(), 6);
+        assert_eq!(
+            cfg.models["primitive-ai/Qwen4-35B-A3B-NVFP4"].upstream_model.as_ref(),
+            "primitive-ai/Qwen4-35B-A3B-NVFP4"
+        );
+        assert!(!cfg.models["primitive-ai/Qwen4-35B-A3B-NVFP4"].renames);
+        assert_eq!(
+            cfg.models["qwen4"].upstream_model.as_ref(),
+            "primitive-ai/Qwen4-35B-A3B-NVFP4"
+        );
+        assert!(cfg.models["qwen4"].renames);
+        assert_eq!(cfg.models["BAAI/bge-m3"].upstream_model.as_ref(), "BAAI/bge-m3");
+        assert!(!cfg.models["BAAI/bge-m3"].renames);
+        assert_eq!(cfg.models["bge-m3"].upstream_model.as_ref(), "BAAI/bge-m3");
+        assert!(cfg.models["bge-m3"].renames);
+        assert_eq!(
+            cfg.models["Qwen/Qwen3-Reranker-0.6B"].upstream_model.as_ref(),
+            "Qwen/Qwen3-Reranker-0.6B"
+        );
+        assert!(!cfg.models["Qwen/Qwen3-Reranker-0.6B"].renames);
+
+        let empty = r#"
+models:
+  - url: http://127.0.0.1:8001
+    aliases: []
+"#;
+        assert!(Config::parse_yaml(empty, None).is_err());
+    }
 }
