@@ -1,0 +1,411 @@
+mod body;
+mod config;
+mod log;
+mod proxy;
+mod vllm;
+
+use std::{
+    convert::Infallible,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use anyhow::Context;
+use hyper::{server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+    task::JoinSet,
+};
+
+use crate::{config::Config, proxy::AppState};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    log::init();
+
+    let arg = std::env::args_os().nth(1);
+    if arg.as_ref().is_some_and(|a| a == "-h" || a == "--help") {
+        println!("usage: tiny-relay [config.yaml]   (default: $CONFIG_PATH or config.yaml)");
+        return Ok(());
+    }
+    let path = arg
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CONFIG_PATH").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("config.yaml"));
+
+    let config = Config::load(&path, None)?;
+    let listen = config.listen;
+    let shutdown_grace = config.shutdown_grace;
+    describe(&config);
+
+    let state = Arc::new(AppState::new(config)?);
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("cannot listen on {listen}"))?;
+    log_info!("listening on http://{listen}, config {}", path.display());
+
+    tokio::spawn(watch_config(path, state.clone()));
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        stop_signal().await;
+        log_info!("shutting down; draining connections for up to {shutdown_grace:?}");
+        let _ = stop_tx.send(true);
+    });
+
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let state = state.clone();
+                        let mut conn_stop = stop_rx.clone();
+                        connections.spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req| {
+                                let state = state.clone();
+                                async move { Ok::<_, Infallible>(proxy::handle(state, req).await) }
+                            });
+                            let conn = http1::Builder::new()
+                                .keep_alive(true)
+                                .header_read_timeout(Duration::from_secs(10))
+                                .serve_connection(io, svc);
+                            tokio::pin!(conn);
+                            tokio::select! {
+                                res = conn.as_mut() => {
+                                    if let Err(err) = res && !err.is_incomplete_message() {
+                                        log_warn!("connection error: {err}");
+                                    }
+                                }
+                                _ = async { let _ = conn_stop.wait_for(|stop| *stop).await; } => {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = conn.await;
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log_warn!("accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+
+    let drain = async {
+        while connections.join_next().await.is_some() {}
+    };
+    if tokio::time::timeout(shutdown_grace, drain).await.is_err() {
+        log_warn!("closing remaining connections after grace period");
+        connections.abort_all();
+    }
+    Ok(())
+}
+
+fn describe(config: &Config) {
+    let aliases: Vec<&str> = config.models.keys().map(String::as_str).collect();
+    log_info!(
+        "models ({}): {} (default: {})",
+        aliases.len(),
+        aliases.join(", "),
+        config.default_route().alias
+    );
+    if config.api_keys.is_empty() {
+        if config.listen.ip().is_loopback() {
+            log_info!("no api_key set: clients need no key");
+        } else {
+            log_warn!(
+                "no api_key set and listening on {}: anyone on the network can use the upstreams",
+                config.listen
+            );
+        }
+    }
+}
+
+async fn stop_signal() {
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// Reloads the YAML config when the file changes (including Kubernetes ConfigMap
+/// atomic symlink swaps) or on SIGHUP. Invalid edits are logged and ignored.
+async fn watch_config(path: PathBuf, state: Arc<AppState>) {
+    let mut hangup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut seen = fingerprint(&path);
+    loop {
+        let forced = tokio::select! {
+            _ = tick.tick() => false,
+            _ = hangup.recv() => true,
+        };
+        let current = fingerprint(&path);
+        if !forced && current == seen {
+            continue;
+        }
+        seen = current;
+        let running = state.config();
+        match Config::load(&path, Some(&running)) {
+            Ok(config) => {
+                if config.listen != running.listen {
+                    log_warn!("listen changed to {}; restart to apply it", config.listen);
+                }
+                log_info!("reloaded {}", path.display());
+                describe(&config);
+                state.replace_config(config);
+            }
+            Err(err) => log_error!("kept the running config: {err:#}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fingerprint(path: &Path) -> Option<(SystemTime, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn fingerprint(path: &Path) -> Option<(SystemTime, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode, header::CONTENT_TYPE};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+
+    async fn spawn_mock_vllm() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let resp = match path.as_str() {
+                            "/health" => Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                            "/v1/models" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(
+                                    r#"{"object":"list","data":[{"id":"upstream/qwen4","object":"model","max_model_len":131072}]}"#,
+                                )))
+                                .unwrap(),
+                            "/v1/chat/completions" => {
+                                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                                let model = v["model"].as_str().unwrap().to_string();
+                                let stream_req = v["stream"].as_bool().unwrap_or(false);
+                                if stream_req {
+                                    let sse = format!(
+                                        "data: {{\"id\":\"1\",\"model\":\"{model}\",\"auth\":\"{auth}\",\"choices\":[]}}\n\ndata: [DONE]\n\n"
+                                    );
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "text/event-stream")
+                                        .body(Full::new(Bytes::from(sse)))
+                                        .unwrap()
+                                } else {
+                                    let out = serde_json::json!({
+                                        "id": "cmpl-1",
+                                        "model": model,
+                                        "upstream_auth": auth,
+                                    });
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(out.to_string())))
+                                        .unwrap()
+                                }
+                            }
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::from_static(b"not found")))
+                                .unwrap(),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn spawn_relay(yaml: &str) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let cfg = Config::parse_yaml(yaml, None).unwrap();
+        let state = Arc::new(AppState::new(cfg).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| {
+                        let state = state.clone();
+                        async move { Ok::<_, Infallible>(proxy::handle(state, req).await) }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn end_to_end_auth_alias_and_sse_streaming() {
+        let (mock_addr, mock_task) = spawn_mock_vllm().await;
+        let yaml = format!(
+            r#"
+listen: 127.0.0.1:0
+api_key: client-secret
+models:
+  - alias: upstream/qwen4
+    aliases:
+      - qwen4
+    url: http://{mock_addr}
+    model: upstream/qwen4
+    api_key: upstream-secret
+"#
+        );
+        let (relay_addr, relay_task) = spawn_relay(&yaml).await;
+        let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build_http::<Full<Bytes>>();
+
+        // 1. /healthz works unauthenticated
+        let resp = client
+            .request(
+                Request::get(format!("http://{relay_addr}/healthz"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. Unauthorized without key
+        let resp = client
+            .request(
+                Request::get(format!("http://{relay_addr}/v1/models"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. /v1/models lists both aliases with upstream metadata
+        let resp = client
+            .request(
+                Request::get(format!("http://{relay_addr}/v1/models"))
+                    .header("authorization", "Bearer client-secret")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let models_json: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(models_json["data"][0]["id"], "upstream/qwen4");
+        assert_eq!(models_json["data"][1]["id"], "qwen4");
+        assert_eq!(models_json["data"][1]["max_model_len"], 131072);
+
+        // 4. Alias rewritten upstream and rewritten back in JSON response + upstream key swapped
+        let resp = client
+            .request(
+                Request::post(format!("http://{relay_addr}/v1/chat/completions"))
+                    .header("authorization", "Bearer client-secret")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"model":"qwen4","messages":[]}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(json["model"], "qwen4");
+        assert_eq!(json["upstream_auth"], "Bearer upstream-secret");
+
+        // 5. SSE streaming rewrites model back to alias
+        let resp = client
+            .request(
+                Request::post(format!("http://{relay_addr}/v1/chat/completions"))
+                    .header("x-api-key", "client-secret")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"model":"qwen4","stream":true}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse = String::from_utf8(
+            resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(sse.contains(r#""model":"qwen4""#));
+        assert!(sse.contains("Bearer upstream-secret"));
+
+        // 6. Unknown model returns vLLM-shaped 404
+        let resp = client
+            .request(
+                Request::post(format!("http://{relay_addr}/v1/chat/completions"))
+                    .header("authorization", "Bearer client-secret")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"model":"does-not-exist"}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        relay_task.abort();
+        mock_task.abort();
+    }
+}
