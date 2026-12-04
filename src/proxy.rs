@@ -170,13 +170,17 @@ pub async fn handle(state: Arc<AppState>, request: Request<Incoming>) -> ProxyRe
         return vllm::livez();
     }
 
-    if !config.api_keys.is_empty()
-        && !open_path(&parts.method, path)
-        && !authorized(&config, &parts.headers)
-    {
-        log_info!("{} {path} 401 unauthorized", parts.method);
-        return vllm::unauthorized();
-    }
+    let key_name = if !config.api_keys.is_empty() && !open_path(&parts.method, path) {
+        match authorized(&config, &parts.headers) {
+            Some(name) => Some(name),
+            None => {
+                log_info!("{} {path} 401 unauthorized", parts.method);
+                return vllm::unauthorized();
+            }
+        }
+    } else {
+        None
+    };
 
     if get && path == "/v1/models" {
         return vllm::models(&state.http, &state.cards, &config).await;
@@ -230,9 +234,20 @@ pub async fn handle(state: Arc<AppState>, request: Request<Incoming>) -> ProxyRe
         },
     };
 
-    forward(&state, &config, route, parts, payload, model_field, started).await
+    forward(
+        &state,
+        &config,
+        route,
+        parts,
+        payload,
+        model_field,
+        key_name,
+        started,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     state: &AppState,
     config: &Config,
@@ -240,6 +255,7 @@ async fn forward(
     parts: Parts,
     payload: Bytes,
     model_field: Option<body::ModelField>,
+    key_name: Option<Arc<str>>,
     started: Instant,
 ) -> ProxyResponse {
     let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
@@ -270,6 +286,7 @@ async fn forward(
             path_and_query,
             base_headers,
             make_body(),
+            key_name,
             started,
         )
         .await
@@ -296,6 +313,7 @@ async fn forward(
             path_and_query,
             base_headers.clone(),
             make_body(),
+            key_name.clone(),
             started,
         )
         .await
@@ -325,6 +343,7 @@ async fn send_once(
     path_and_query: &str,
     mut headers: HeaderMap,
     body: RelayBody,
+    key_name: Option<Arc<str>>,
     started: Instant,
 ) -> Result<ProxyResponse, SendFailure> {
     let uri = upstream
@@ -347,6 +366,7 @@ async fn send_once(
         method: method.clone(),
         path: req_path.to_string(),
         alias: route.alias.clone(),
+        key_name,
         started,
         status: None,
         first_byte: Duration::ZERO,
@@ -383,6 +403,7 @@ struct Exchange {
     method: Method,
     path: String,
     alias: Arc<str>,
+    key_name: Option<Arc<str>>,
     started: Instant,
     status: Option<StatusCode>,
     first_byte: Duration,
@@ -393,32 +414,36 @@ impl Drop for Exchange {
     fn drop(&mut self) {
         self.upstream.end();
         let total = self.started.elapsed();
+        let key = self.key_name.as_deref().unwrap_or("-");
         match self.status {
             Some(status) if self.outcome == "done" => log_info!(
-                "{} {} {} -> {} {} ttfb={:.1}ms total={:.1}ms",
+                "{} {} {} key={} -> {} {} ttfb={:.1}ms total={:.1}ms",
                 self.method,
                 self.path,
                 self.alias,
+                key,
                 self.upstream.url,
                 status.as_u16(),
                 self.first_byte.as_secs_f64() * 1000.0,
                 total.as_secs_f64() * 1000.0
             ),
             Some(status) => log_warn!(
-                "{} {} {} -> {} {} {} after {:.1}ms",
+                "{} {} {} key={} -> {} {} {} after {:.1}ms",
                 self.method,
                 self.path,
                 self.alias,
+                key,
                 self.upstream.url,
                 status.as_u16(),
                 self.outcome,
                 total.as_secs_f64() * 1000.0
             ),
             None => log_warn!(
-                "{} {} {} -> {} {} after {:.1}ms",
+                "{} {} {} key={} -> {} {} after {:.1}ms",
                 self.method,
                 self.path,
                 self.alias,
+                key,
                 self.upstream.url,
                 self.outcome,
                 total.as_secs_f64() * 1000.0
@@ -566,7 +591,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-fn authorized(config: &Config, headers: &HeaderMap) -> bool {
+fn authorized(config: &Config, headers: &HeaderMap) -> Option<Arc<str>> {
     let bearer = headers.get(AUTHORIZATION).and_then(|value| {
         let value = value.to_str().ok()?;
         let (scheme, token) = value.split_once(' ')?;
@@ -574,13 +599,15 @@ fn authorized(config: &Config, headers: &HeaderMap) -> bool {
             .eq_ignore_ascii_case("bearer")
             .then(|| token.trim().as_bytes())
     });
-    let Some(presented) = bearer.or_else(|| headers.get(X_API_KEY).map(|v| v.as_bytes())) else {
-        return false;
-    };
-    config
-        .api_keys
-        .iter()
-        .fold(false, |ok, key| ok | constant_time_eq(key, presented))
+    let presented = bearer.or_else(|| headers.get(X_API_KEY).map(|v| v.as_bytes()))?;
+    // Compare against every configured key without short-circuiting.
+    let mut matched: Option<usize> = None;
+    for (idx, key) in config.api_keys.iter().enumerate() {
+        if constant_time_eq(&key.secret, presented) {
+            matched = Some(idx);
+        }
+    }
+    matched.map(|idx| config.api_keys[idx].name.clone())
 }
 
 #[inline]

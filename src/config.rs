@@ -1,7 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -30,6 +30,9 @@ struct FileConfig {
     listen: SocketAddr,
     api_key: Option<OneOrMany>,
     api_key_env: Option<String>,
+    #[serde(default)]
+    api_keys: Vec<FileNamedKey>,
+    api_keys_file: Option<PathBuf>,
     #[serde(default = "default_max_body_mib")]
     max_body_mib: usize,
     #[serde(default = "default_connect_timeout_secs")]
@@ -38,6 +41,30 @@ struct FileConfig {
     shutdown_grace_secs: u64,
     #[serde(default)]
     models: Vec<FileModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileNamedKey {
+    name: String,
+    key: Option<String>,
+    key_env: Option<String>,
+    #[serde(default)]
+    optional: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KeysFile {
+    Wrapped { keys: KeysFileEntries },
+    Direct(KeysFileEntries),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KeysFileEntries {
+    List(Vec<FileNamedKey>),
+    Map(BTreeMap<String, String>),
 }
 
 #[derive(Deserialize)]
@@ -84,10 +111,17 @@ fn default_shutdown_grace_secs() -> u64 {
     10
 }
 
+pub struct NamedKey {
+    pub name: Arc<str>,
+    pub secret: Vec<u8>,
+}
+
 pub struct Config {
     pub listen: SocketAddr,
-    /// Keys clients may present. Empty disables client authentication.
-    pub api_keys: Vec<Vec<u8>>,
+    /// Named keys clients may present. Empty disables client authentication.
+    pub api_keys: Vec<NamedKey>,
+    /// Optional external keys file watched alongside config.yaml for live key rotation.
+    pub api_keys_file: Option<PathBuf>,
     pub max_body_bytes: usize,
     pub connect_timeout: Duration,
     pub shutdown_grace: Duration,
@@ -187,11 +221,20 @@ impl Config {
     pub fn load(path: &Path, previous: Option<&Config>) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read {}", path.display()))?;
-        Self::parse_yaml(&text, previous)
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        Self::parse_yaml_with_base(&text, base_dir, previous)
             .with_context(|| format!("invalid config {}", path.display()))
     }
 
     pub fn parse_yaml(text: &str, previous: Option<&Config>) -> Result<Config> {
+        Self::parse_yaml_with_base(text, None, previous)
+    }
+
+    fn parse_yaml_with_base(
+        text: &str,
+        base_dir: Option<&Path>,
+        previous: Option<&Config>,
+    ) -> Result<Config> {
         let file: FileConfig = serde_yaml_ng::from_str(text)?;
         if file.models.is_empty() {
             bail!("configure at least one entry under `models`");
@@ -203,16 +246,33 @@ impl Config {
             bail!("connect_timeout_secs must be at least 1");
         }
 
-        let mut api_keys: Vec<Vec<u8>> = file
-            .api_key
-            .map(OneOrMany::into_vec)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .map(String::into_bytes)
-            .collect();
+        let auth_configured = file.api_key.is_some()
+            || file.api_key_env.is_some()
+            || !file.api_keys.is_empty()
+            || file.api_keys_file.is_some();
 
+        let mut api_keys: Vec<NamedKey> = Vec::new();
+        let mut seen_key_names: HashSet<String> = HashSet::new();
+
+        // 1. Legacy inline `api_key`
+        if let Some(raw_keys) = file.api_key {
+            let list: Vec<String> = raw_keys
+                .into_vec()
+                .into_iter()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect();
+            for (i, secret) in list.iter().enumerate() {
+                let name = if list.len() == 1 {
+                    "default".to_string()
+                } else {
+                    format!("default-{}", i + 1)
+                };
+                push_named_key(&mut api_keys, &mut seen_key_names, name, secret)?;
+            }
+        }
+
+        // 2. Legacy / env-backed `api_key_env` (supports `value` or `name=value` entries)
         if let Some(env_name) = file.api_key_env.as_deref() {
             let env_name = env_name.trim();
             if env_name.is_empty() {
@@ -220,16 +280,60 @@ impl Config {
             }
             let raw = std::env::var(env_name)
                 .with_context(|| format!("environment variable `{env_name}` (api_key_env) is not set"))?;
-            let parsed: Vec<Vec<u8>> = raw
+            let entries: Vec<&str> = raw
                 .split([',', '\n'])
                 .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .map(|k| k.as_bytes().to_vec())
+                .filter(|s| !s.is_empty())
                 .collect();
-            if parsed.is_empty() {
+            if entries.is_empty() {
                 bail!("environment variable `{env_name}` (api_key_env) is empty");
             }
-            api_keys.extend(parsed);
+            for (i, item) in entries.iter().enumerate() {
+                let (name, secret) = match item.split_once('=') {
+                    Some((n, s)) if !n.trim().is_empty() && !s.trim().is_empty() => {
+                        (n.trim().to_string(), s.trim())
+                    }
+                    _ => {
+                        let name = if entries.len() == 1 && !seen_key_names.contains("default") {
+                            "default".to_string()
+                        } else {
+                            format!("{env_name}-{}", i + 1)
+                        };
+                        (name, *item)
+                    }
+                };
+                push_named_key(&mut api_keys, &mut seen_key_names, name, secret)?;
+            }
+        }
+
+        // 3. Inline/env-backed named `api_keys` list
+        for entry in file.api_keys {
+            load_file_named_key(&mut api_keys, &mut seen_key_names, entry, "api_keys")?;
+        }
+
+        // 4. Hot-reloadable external `api_keys_file` (ideal for Kubernetes Secret volume mounts)
+        let api_keys_file = file.api_keys_file.map(|p| {
+            if p.is_absolute() {
+                p
+            } else if let Some(dir) = base_dir {
+                dir.join(p)
+            } else {
+                p
+            }
+        });
+        if let Some(ref keys_path) = api_keys_file {
+            let count_before = api_keys.len();
+            load_keys_file(keys_path, &mut api_keys, &mut seen_key_names)?;
+            if api_keys.len() == count_before {
+                bail!(
+                    "api_keys_file {} defined no active keys",
+                    keys_path.display()
+                );
+            }
+        }
+
+        if auth_configured && api_keys.is_empty() {
+            bail!("authentication is configured but resolved to zero active API keys");
         }
 
         let mut upstreams: HashMap<String, Arc<Upstream>> = HashMap::new();
@@ -284,7 +388,10 @@ impl Config {
             )?;
             let (api_key, bearer) = match upstream_key {
                 Some(key) => (
-                    Some(secret_header(&key).with_context(|| format!("models[{idx}] ({primary}): api_key"))?),
+                    Some(
+                        secret_header(&key)
+                            .with_context(|| format!("models[{idx}] ({primary}): api_key"))?,
+                    ),
                     Some(
                         secret_header(&format!("Bearer {key}"))
                             .with_context(|| format!("models[{idx}] ({primary}): api_key"))?,
@@ -338,6 +445,7 @@ impl Config {
         Ok(Config {
             listen: file.listen,
             api_keys,
+            api_keys_file,
             max_body_bytes: file.max_body_mib.saturating_mul(1024 * 1024),
             connect_timeout: Duration::from_secs(file.connect_timeout_secs),
             shutdown_grace: Duration::from_secs(file.shutdown_grace_secs),
@@ -348,7 +456,10 @@ impl Config {
 
     #[inline]
     pub fn default_route(&self) -> &Arc<Route> {
-        self.models.first().expect("config requires at least one model").1
+        self.models
+            .first()
+            .expect("config requires at least one model")
+            .1
     }
 
     /// Each distinct upstream once, in config order, with the credentials of the first route using it.
@@ -363,6 +474,98 @@ impl Config {
         }
         servers
     }
+}
+
+fn push_named_key(
+    out: &mut Vec<NamedKey>,
+    seen: &mut HashSet<String>,
+    name: String,
+    secret: &str,
+) -> Result<()> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        bail!("API key name must not be empty");
+    }
+    let secret = secret.trim();
+    if secret.is_empty() {
+        bail!("API key `{name}` must not be empty");
+    }
+    if !seen.insert(name.clone()) {
+        bail!("duplicate API key name `{name}`");
+    }
+    out.push(NamedKey {
+        name: Arc::from(name.as_str()),
+        secret: secret.as_bytes().to_vec(),
+    });
+    Ok(())
+}
+
+fn load_file_named_key(
+    out: &mut Vec<NamedKey>,
+    seen: &mut HashSet<String>,
+    entry: FileNamedKey,
+    source: &str,
+) -> Result<()> {
+    let name = entry.name.trim().to_string();
+    if name.is_empty() {
+        bail!("{source}: key name must not be empty");
+    }
+    if entry.key.is_some() && entry.key_env.is_some() {
+        bail!("{source} (`{name}`): set either `key` or `key_env`, not both");
+    }
+    let secret = if let Some(env_name) = entry.key_env.as_deref() {
+        let env_name = env_name.trim();
+        if env_name.is_empty() {
+            bail!("{source} (`{name}`): key_env must not be empty");
+        }
+        match std::env::var(env_name) {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ if entry.optional => return Ok(()),
+            Ok(_) => bail!("{source} (`{name}`): environment variable `{env_name}` is empty"),
+            Err(_) => bail!("{source} (`{name}`): environment variable `{env_name}` is not set"),
+        }
+    } else if let Some(val) = entry.key {
+        if val.trim().is_empty() {
+            if entry.optional {
+                return Ok(());
+            }
+            bail!("{source} (`{name}`): key must not be empty");
+        }
+        val
+    } else if entry.optional {
+        return Ok(());
+    } else {
+        bail!("{source} (`{name}`): set either `key` or `key_env`");
+    };
+    push_named_key(out, seen, name, &secret)
+}
+
+fn load_keys_file(
+    path: &Path,
+    out: &mut Vec<NamedKey>,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read api_keys_file {}", path.display()))?;
+    let parsed: KeysFile = serde_yaml_ng::from_str(&text)
+        .with_context(|| format!("invalid YAML in api_keys_file {}", path.display()))?;
+    let entries = match parsed {
+        KeysFile::Wrapped { keys } => keys,
+        KeysFile::Direct(keys) => keys,
+    };
+    match entries {
+        KeysFileEntries::Map(map) => {
+            for (name, secret) in map {
+                push_named_key(out, seen, name, &secret)?;
+            }
+        }
+        KeysFileEntries::List(list) => {
+            for entry in list {
+                load_file_named_key(out, seen, entry, "api_keys_file")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ParsedUrl {
@@ -432,7 +635,10 @@ fn resolve_optional_secret(
         }
         return Ok(Some(val));
     }
-    Ok(literal.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+    Ok(literal
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
 }
 
 fn secret_header(value: &str) -> Result<HeaderValue> {

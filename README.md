@@ -20,7 +20,7 @@ A tiny, ultra-fast Rust reverse proxy for vLLM and OpenAI-compatible inference b
 
 ```yaml
 listen: 0.0.0.0:8080
-api_key_env: RELAY_API_KEY
+api_keys_file: /secrets/keys.yaml
 
 models:
   - alias: primitive-ai/Qwen4-35B-A3B-NVFP4
@@ -35,6 +35,22 @@ models:
     url: http://192.168.1.30:8003
     api_key_env: VLLM_API_KEY
 ```
+
+### Named API keys & zero-downtime rotation
+
+Put named client keys in a separate YAML file referenced by `api_keys_file` (in Kubernetes, mount a `Secret` volume at `/secrets/keys.yaml`):
+
+```yaml
+# /secrets/keys.yaml
+default: "sk-..."
+mate-app: "sk-..."
+rotation-2026-12: "sk-..."
+```
+
+- `tiny-relay` watches both `config.yaml` and `api_keys_file` (including Kubernetes atomic symlink swaps) and reloads within ~2 seconds with **zero pod restart**.
+- Every request log line prints `key=<name>` (never the secret), making it easy to verify no clients are still using an old key before revoking it.
+- Empty or invalid edits fail closed and keep the last valid key set active.
+- Inline/env-backed `api_keys:` (`- name: ... / key_env: ...`) and simple `api_key` / `api_key_env` are also supported.
 
 - `models` is ordered; the first entry's primary `alias` is the default route for requests without a `model` field (such as `/version` or `/tokenizer_info`).
 - `url` accepts either a single URL or a list of URLs (least-busy routing with 10 s failover on connection errors).

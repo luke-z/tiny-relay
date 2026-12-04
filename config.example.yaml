@@ -1,23 +1,29 @@
 # tiny-relay configuration (YAML).
-# Edits reload automatically within ~2 seconds (or immediately on SIGHUP),
-# except `listen` which requires a restart.
+# Changes to config.yaml and api_keys_file reload automatically within ~2 seconds
+# (or immediately on SIGHUP), except `listen` which requires a restart.
 
 listen: 0.0.0.0:8080
 
-# Client authentication (Bearer token or x-api-key).
-# Prefer `api_key_env` in Kubernetes so secrets stay in a Secret, not a ConfigMap.
-# Supports a single key or comma/newline-separated keys in the env var.
-# Omit both `api_key` and `api_key_env` to disable client authentication.
-api_key_env: RELAY_API_KEY
-# api_key: change-me
+# Named client API keys (recommended for zero-downtime key rotation in Kubernetes):
+# Mount a Kubernetes Secret at /secrets/keys.yaml containing `name: secret` pairs.
+# Adding or removing keys in the Secret hot-reloads live with zero pod restart,
+# and every request log records `key=<name>` (never the secret) so you can verify
+# an old key is idle before revoking it.
+api_keys_file: /secrets/keys.yaml
+
+# Alternative: inline or env-backed named keys directly in config.yaml:
+# api_keys:
+#   - name: primary
+#     key_env: RELAY_API_KEY_PRIMARY
+#   - name: rotation-next
+#     key_env: RELAY_API_KEY_NEXT
+#     optional: true
 
 # Optional limits and timeouts (defaults shown):
 # max_body_mib: 256
 # connect_timeout_secs: 5
 # shutdown_grace_secs: 10
 
-# Ordered list of upstream model routes.
-# The first entry's primary `alias` is the default route for requests without a `model` field.
 models:
   - alias: primitive-ai/Qwen4-35B-A3B-NVFP4
     aliases:
@@ -28,9 +34,14 @@ models:
     api_key_env: VLLM_API_KEY
 
   - alias: BAAI/bge-m3
+    aliases:
+      - bge-m3
     url: http://192.168.1.30:8003
     api_key_env: VLLM_API_KEY
 
-  - alias: Qwen/Qwen3-Reranker-4B
+  - alias: Qwen/Qwen3-Reranker-0.6B
+    aliases:
+      - qwen3-reranker-0.6b
+      - reranker
     url: http://192.168.1.30:8004
     api_key_env: VLLM_API_KEY

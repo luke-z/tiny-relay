@@ -139,6 +139,17 @@ fn describe(config: &Config) {
                 config.listen
             );
         }
+    } else {
+        let names: Vec<&str> = config.api_keys.iter().map(|k| k.name.as_ref()).collect();
+        match &config.api_keys_file {
+            Some(file) => log_info!(
+                "api keys ({}): {} (file: {})",
+                names.len(),
+                names.join(", "),
+                file.display()
+            ),
+            None => log_info!("api keys ({}): {}", names.len(), names.join(", ")),
+        }
     }
 }
 
@@ -150,28 +161,37 @@ async fn stop_signal() {
     }
 }
 
-/// Reloads the YAML config when the file changes (including Kubernetes ConfigMap
-/// atomic symlink swaps) or on SIGHUP. Invalid edits are logged and ignored.
+/// Reloads the YAML config when config.yaml or api_keys_file changes (including
+/// Kubernetes ConfigMap/Secret atomic symlink swaps) or on SIGHUP.
+/// Invalid edits are logged and ignored so the running config stays active.
 async fn watch_config(path: PathBuf, state: Arc<AppState>) {
     let mut hangup = signal(SignalKind::hangup()).expect("SIGHUP handler");
     let mut tick = tokio::time::interval(Duration::from_secs(2));
-    let mut seen = fingerprint(&path);
+    let mut seen_cfg = fingerprint(&path);
+    let mut seen_keys = state
+        .config()
+        .api_keys_file
+        .as_deref()
+        .and_then(fingerprint);
     loop {
         let forced = tokio::select! {
             _ = tick.tick() => false,
             _ = hangup.recv() => true,
         };
-        let current = fingerprint(&path);
-        if !forced && current == seen {
+        let running = state.config();
+        let current_cfg = fingerprint(&path);
+        let current_keys = running.api_keys_file.as_deref().and_then(fingerprint);
+        if !forced && current_cfg == seen_cfg && current_keys == seen_keys {
             continue;
         }
-        seen = current;
-        let running = state.config();
+        seen_cfg = current_cfg;
+        seen_keys = current_keys;
         match Config::load(&path, Some(&running)) {
             Ok(config) => {
                 if config.listen != running.listen {
                     log_warn!("listen changed to {}; restart to apply it", config.listen);
                 }
+                seen_keys = config.api_keys_file.as_deref().and_then(fingerprint);
                 log_info!("reloaded {}", path.display());
                 describe(&config);
                 state.replace_config(config);
@@ -411,6 +431,109 @@ models:
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
+        relay_task.abort();
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn named_api_keys_file_and_live_rotation() {
+        let (mock_addr, mock_task) = spawn_mock_vllm().await;
+        let dir = std::env::temp_dir().join(format!("tiny-relay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys_path = dir.join("keys.yaml");
+        let cfg_path = dir.join("config.yaml");
+
+        std::fs::write(
+            &keys_path,
+            "codex: key-codex-v1\nmate-app: key-mate-v1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "listen: 127.0.0.1:0\napi_keys_file: {}\nmodels:\n  - alias: qwen4\n    url: http://{mock_addr}\n    model: upstream/qwen4\n",
+                keys_path.display()
+            ),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&cfg_path, None).unwrap();
+        assert_eq!(cfg.api_keys.len(), 2);
+        let state = Arc::new(AppState::new(cfg).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let relay_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = srv_state.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| {
+                        let state = state.clone();
+                        async move { Ok::<_, Infallible>(proxy::handle(state, req).await) }
+                    });
+                    let _ = http1_builder().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<Full<Bytes>>();
+
+        // Both initial named keys work
+        for k in ["key-codex-v1", "key-mate-v1"] {
+            let resp = client
+                .request(
+                    Request::get(format!("http://{relay_addr}/v1/models"))
+                        .header("authorization", format!("Bearer {k}"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Rotate: revoke codex-v1, add codex-v2, keep mate-v1
+        std::fs::write(
+            &keys_path,
+            "codex-v2: key-codex-v2\nmate-app: key-mate-v1\n",
+        )
+        .unwrap();
+        let reloaded = Config::load(&cfg_path, Some(&state.config())).unwrap();
+        state.replace_config(reloaded);
+
+        let revoked = client
+            .request(
+                Request::get(format!("http://{relay_addr}/v1/models"))
+                    .header("authorization", "Bearer key-codex-v1")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
+        let rotated = client
+            .request(
+                Request::get(format!("http://{relay_addr}/v1/models"))
+                    .header("authorization", "Bearer key-codex-v2")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotated.status(), StatusCode::OK);
+
+        // Empty keys file fails closed
+        std::fs::write(&keys_path, "{}\n").unwrap();
+        assert!(Config::load(&cfg_path, Some(&state.config())).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
         relay_task.abort();
         mock_task.abort();
     }
